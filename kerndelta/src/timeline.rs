@@ -67,6 +67,9 @@ struct InternalProc {
     comm_id: u32,
     exec_path_id: u32,
     cmdline_id: u32,
+    cgroup_id: u32,
+    cgroup_kind_id: u32,
+    container_id_id: u32,
     birth_ts_ns: u64,
     exec_ts_ns: Option<u64>,
     exit_ts_ns: Option<u64>,
@@ -120,6 +123,12 @@ pub struct ProcView {
     pub exec_path: String,
     #[serde(default)]
     pub cmdline: String,
+    #[serde(default)]
+    pub cgroup: String,
+    #[serde(default)]
+    pub cgroup_kind: String, // "container" | "service" | "host"
+    #[serde(default)]
+    pub container_id: String,
     pub birth_ts_ns: u64,
     pub exec_ts_ns: Option<u64>,
     pub exit_ts_ns: Option<u64>,
@@ -505,6 +514,9 @@ impl TimelineStore {
             let comm_id = self.pool.intern(&pv.comm);
             let exec_path_id = self.pool.intern(&pv.exec_path);
             let cmdline_id = self.pool.intern(&pv.cmdline);
+            let cgroup_id = self.pool.intern(&pv.cgroup);
+            let cgroup_kind_id = self.pool.intern(&pv.cgroup_kind);
+            let container_id_id = self.pool.intern(&pv.container_id);
             if pv.exit_ts_ns.is_none() {
                 self.active_by_pid.insert(pv.pid, new_id);
             }
@@ -519,6 +531,9 @@ impl TimelineStore {
                     comm_id,
                     exec_path_id,
                     cmdline_id,
+                    cgroup_id,
+                    cgroup_kind_id,
+                    container_id_id,
                     birth_ts_ns: pv.birth_ts_ns,
                     exec_ts_ns: pv.exec_ts_ns,
                     exit_ts_ns: pv.exit_ts_ns,
@@ -667,14 +682,18 @@ impl TimelineStore {
                 .ok()
                 .map(|b| decode_argv_and_redact(&b, false))
                 .unwrap_or_default();
-            raw_list.push((pid, ppid, uid, comm.to_owned(), exe, cmdline, birth_ts_ns));
+            let (cg_path, cg_kind, cid) = read_proc_cgroup(pid).unwrap_or_default();
+            raw_list.push((pid, ppid, uid, comm.to_owned(), exe, cmdline, cg_path, cg_kind, cid, birth_ts_ns));
         }
 
-        for (pid, ppid, uid, comm, exe, cmdline, birth_ts_ns) in &raw_list {
+        for (pid, ppid, uid, comm, exe, cmdline, cg_path, cg_kind, cid, birth_ts_ns) in &raw_list {
             let id = self.alloc_proc_id();
             let comm_id = self.pool.intern(comm);
             let exec_path_id = self.pool.intern(exe);
             let cmdline_id = self.pool.intern(cmdline);
+            let cgroup_id = self.pool.intern(cg_path);
+            let cgroup_kind_id = self.pool.intern(cg_kind);
+            let container_id_id = self.pool.intern(cid);
             self.active_by_pid.insert(*pid, id);
             self.procs.insert(
                 id,
@@ -687,6 +706,9 @@ impl TimelineStore {
                     comm_id,
                     exec_path_id,
                     cmdline_id,
+                    cgroup_id,
+                    cgroup_kind_id,
+                    container_id_id,
                     birth_ts_ns: *birth_ts_ns,
                     exec_ts_ns: None,
                     exit_ts_ns: None,
@@ -726,6 +748,18 @@ impl TimelineStore {
             }
             None => (None, 0, ts_ns),
         };
+        let (parent_cg_id, parent_kind_id, parent_cid_id) = parent_proc_id
+            .and_then(|pid_id| self.procs.get(&pid_id))
+            .map(|pp| (pp.cgroup_id, pp.cgroup_kind_id, pp.container_id_id))
+            .unwrap_or((0, 0, 0));
+        let (cgroup_id, cgroup_kind_id, container_id_id) = match read_proc_cgroup(pid) {
+            Some((cg, kind, cid)) if !cg.is_empty() => (
+                self.pool.intern(&cg),
+                self.pool.intern(&kind),
+                self.pool.intern(&cid),
+            ),
+            _ => (parent_cg_id, parent_kind_id, parent_cid_id),
+        };
         let id = self.alloc_proc_id();
         let comm_id = self.pool.intern(comm);
         self.active_by_pid.insert(pid, id);
@@ -740,6 +774,9 @@ impl TimelineStore {
                 comm_id,
                 exec_path_id: 0,
                 cmdline_id: 0,
+                cgroup_id,
+                cgroup_kind_id,
+                container_id_id,
                 birth_ts_ns,
                 exec_ts_ns: None,
                 exit_ts_ns: None,
@@ -816,12 +853,24 @@ impl TimelineStore {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&comm);
                 let comm_id = self.pool.intern(base_comm);
+                let live_cg = read_proc_cgroup(ev.tgid).map(|(cg, kind, cid)| {
+                    (
+                        self.pool.intern(&cg),
+                        self.pool.intern(&kind),
+                        self.pool.intern(&cid),
+                    )
+                });
                 if let Some(p) = self.procs.get_mut(&proc_id) {
                     p.exec_ts_ns = Some(ev.ts_ns);
                     p.exec_path_id = path_id;
                     p.cmdline_id = cmdline_id;
                     p.comm_id = comm_id;
                     p.uid = ev.uid;
+                    if let Some((cg_id, kind_id, cid_id)) = live_cg {
+                        p.cgroup_id = cg_id;
+                        p.cgroup_kind_id = kind_id;
+                        p.container_id_id = cid_id;
+                    }
                 }
                 self.promote_chain(proc_id);
             }
@@ -1307,6 +1356,9 @@ impl TimelineStore {
             p.comm_id = new_pool.intern(self.pool.get(p.comm_id));
             p.exec_path_id = new_pool.intern(self.pool.get(p.exec_path_id));
             p.cmdline_id = new_pool.intern(self.pool.get(p.cmdline_id));
+            p.cgroup_id = new_pool.intern(self.pool.get(p.cgroup_id));
+            p.cgroup_kind_id = new_pool.intern(self.pool.get(p.cgroup_kind_id));
+            p.container_id_id = new_pool.intern(self.pool.get(p.container_id_id));
         }
         let mut remapped_paths: HashMap<u32, u32> = HashMap::new();
         let mut remap = |old_id: u32, old_pool: &StringPool| -> u32 {
@@ -1467,6 +1519,13 @@ impl TimelineStore {
         // Compact string pool when dead strings accumulate
         if self.pool.len() > (self.file_changes.len() + self.procs.len() + self.net_sessions.len() + 2048) * 2 {
             self.compact_string_pool();
+        }
+        // Release burst capacity after traffic spikes age out of the rolling window
+        if self.file_changes.capacity() > self.file_changes.len().saturating_mul(2) + 4096 {
+            self.file_changes.shrink_to_fit();
+        }
+        if self.agg_index.capacity() > self.agg_index.len().saturating_mul(2) + 4096 {
+            self.agg_index.shrink_to_fit();
         }
     }
 
@@ -1658,6 +1717,9 @@ impl TimelineStore {
                 comm: self.pool.get(p.comm_id).to_owned(),
                 exec_path: self.pool.get(p.exec_path_id).to_owned(),
                 cmdline: self.pool.get(p.cmdline_id).to_owned(),
+                cgroup: self.pool.get(p.cgroup_id).to_owned(),
+                cgroup_kind: self.pool.get(p.cgroup_kind_id).to_owned(),
+                container_id: self.pool.get(p.container_id_id).to_owned(),
                 birth_ts_ns: p.birth_ts_ns,
                 exec_ts_ns: p.exec_ts_ns,
                 exit_ts_ns: p.exit_ts_ns,
@@ -1718,6 +1780,67 @@ fn cstr_bytes(buf: &[u8], hint_len: usize) -> String {
     let slice = if cap == 0 { &buf[..] } else { &buf[..cap] };
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
     String::from_utf8_lossy(&slice[..end]).into_owned()
+}
+
+fn read_proc_cgroup(pid: u32) -> Option<(String, String, String)> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    Some(parse_cgroup_info(&raw))
+}
+
+fn extract_hex_id_after(s: &str, marker: &str) -> Option<String> {
+    let idx = s.find(marker)?;
+    let rest = &s[idx + marker.len()..];
+    let hex_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_hexdigit())
+        .count();
+    if hex_len >= 12 {
+        Some(rest[..12].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn parse_cgroup_info(raw: &str) -> (String, String, String) {
+    let mut best = "";
+    for line in raw.lines() {
+        let mut parts = line.splitn(3, ':');
+        let Some(hier) = parts.next() else { continue };
+        let _ = parts.next();
+        let Some(path) = parts.next() else { continue };
+        let path = path.trim();
+        if hier == "0" {
+            best = path;
+            break;
+        }
+        if best.is_empty() || (best == "/" && path != "/") {
+            best = path;
+        }
+    }
+    if best.is_empty() || best == "/" || best == "/init.scope" {
+        return (best.to_owned(), "host".to_owned(), String::new());
+    }
+    let cid = extract_hex_id_after(best, "docker-")
+        .or_else(|| extract_hex_id_after(best, "/docker/"))
+        .or_else(|| extract_hex_id_after(best, "cri-containerd-"))
+        .or_else(|| extract_hex_id_after(best, "containerd/"))
+        .or_else(|| extract_hex_id_after(best, "libpod-"))
+        .unwrap_or_default();
+    let is_container = !cid.is_empty()
+        || best.contains("kubepods")
+        || best.contains("/lxc/")
+        || best.contains("/machine.slice/")
+        || best.contains("/docker/")
+        || best.contains("/docker-")
+        || best.contains("/containerd/")
+        || best.contains("cri-containerd-");
+    if is_container {
+        return (best.to_owned(), "container".to_owned(), cid);
+    }
+    if best.contains("/system.slice/") || best.contains("/user.slice/") {
+        return (best.to_owned(), "service".to_owned(), String::new());
+    }
+    (best.to_owned(), "host".to_owned(), String::new())
 }
 
 fn decode_argv_and_redact(raw: &[u8], truncated: bool) -> String {

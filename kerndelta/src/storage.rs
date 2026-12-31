@@ -11,15 +11,12 @@ use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const DEFAULT_SEG_SECS: u64 = 300; // 5-minute immutable warm segments
-
 #[derive(Clone, Debug)]
 pub struct StorageConfig {
     pub dir: PathBuf,
     pub warm_retain_secs: u64,
     pub cold_retain_secs: u64,
     pub max_disk_bytes: u64,
-    pub segment_secs: u64,
 }
 
 impl StorageConfig {
@@ -29,7 +26,6 @@ impl StorageConfig {
             warm_retain_secs,
             cold_retain_secs,
             max_disk_bytes: max_disk_mb.saturating_mul(1024 * 1024),
-            segment_secs: DEFAULT_SEG_SECS,
         }
     }
 }
@@ -78,10 +74,24 @@ pub struct StorageStats {
     pub last_flush_unix_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct SegmentDataRef<'a> {
+    start_unix_ms: u64,
+    end_unix_ms: u64,
+    boot_ref_ns: u64,
+    procs: Vec<&'a ProcView>,
+    file_changes: Vec<&'a FileChangeView>,
+    net_sessions: Vec<&'a NetSessionView>,
+    mem_events: Vec<&'a MemEventView>,
+    log_deltas: &'a [LogDeltaView],
+}
+
 pub struct TieredStorage {
     pub cfg: StorageConfig,
     last_seg_end_ms: u64,
     last_flush_unix_ms: Option<u64>,
+    warm_metas: Vec<SegmentMeta>,
+    cold_metas: Vec<SegmentMeta>,
 }
 
 impl TieredStorage {
@@ -89,10 +99,14 @@ impl TieredStorage {
         fs::create_dir_all(cfg.dir.join("warm")).map_err(|e| format!("create warm dir: {e}"))?;
         fs::create_dir_all(cfg.dir.join("cold")).map_err(|e| format!("create cold dir: {e}"))?;
         let now_ms = unix_now_ms();
+        let warm_metas = scan_tier(&cfg.dir, "warm");
+        let cold_metas = scan_tier(&cfg.dir, "cold");
         Ok(Self {
             cfg,
             last_seg_end_ms: now_ms,
             last_flush_unix_ms: None,
+            warm_metas,
+            cold_metas,
         })
     }
 
@@ -124,10 +138,6 @@ impl TieredStorage {
         Ok(())
     }
 
-    pub fn should_seal_segment(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.last_seg_end_ms) >= self.cfg.segment_secs.saturating_mul(1000)
-    }
-
     pub fn seal_warm_segment(&mut self, snap: &SnapshotPayload) -> Result<Option<SegmentMeta>, String> {
         let end_ms = snap.generated_unix_ms;
         let start_ms = self.last_seg_end_ms.min(end_ms);
@@ -137,7 +147,7 @@ impl TieredStorage {
         let start_ns = unix_ms_to_boot_ns(snap, start_ms);
         let end_ns = snap.boot_now_ns;
 
-        let mut fcs = Vec::new();
+        let mut fcs: Vec<&FileChangeView> = Vec::new();
         let mut fc_procs = HashSet::new();
         let mut write_records = 0usize;
         let mut read_records = 0usize;
@@ -149,18 +159,18 @@ impl TieredStorage {
                     write_records += 1;
                 }
                 fc_procs.insert(fc.proc_id);
-                fcs.push(fc.clone());
+                fcs.push(fc);
             }
         }
 
-        let mut nets = Vec::new();
+        let mut nets: Vec<&NetSessionView> = Vec::new();
         let mut net_pids = HashSet::new();
         for ns in &snap.net_sessions {
             if ns.last_ts_ns >= start_ns && ns.open_ts_ns <= end_ns {
                 if ns.pid > 0 {
                     net_pids.insert(ns.pid);
                 }
-                nets.push(ns.clone());
+                nets.push(ns);
             }
         }
 
@@ -192,11 +202,10 @@ impl TieredStorage {
                 break;
             }
         }
-        let procs: Vec<ProcView> = snap
+        let procs: Vec<&ProcView> = snap
             .procs
             .iter()
             .filter(|p| keep_procs.contains(&p.proc_id))
-            .cloned()
             .collect();
 
         if procs.is_empty() && fcs.is_empty() && nets.is_empty() {
@@ -210,20 +219,22 @@ impl TieredStorage {
         let tmp_path = warm_dir.join(format!("{seg_name}.tmp"));
         let final_path = warm_dir.join(&seg_name);
 
-        let seg_data = SegmentData {
+        let mem_events: Vec<&MemEventView> = snap
+            .mem_events
+            .iter()
+            .filter(|m| m.last_ts_ns >= start_ns && m.first_ts_ns <= end_ns)
+            .collect();
+        let procs_count = procs.len();
+        let net_records = nets.len();
+        let seg_data = SegmentDataRef {
             start_unix_ms: start_ms,
             end_unix_ms: end_ms,
             boot_ref_ns: snap.boot_now_ns,
             procs,
             file_changes: fcs,
             net_sessions: nets,
-            mem_events: snap
-                .mem_events
-                .iter()
-                .filter(|m| m.last_ts_ns >= start_ns && m.first_ts_ns <= end_ns)
-                .cloned()
-                .collect(),
-            log_deltas: snap.log_deltas.clone(),
+            mem_events,
+            log_deltas: &snap.log_deltas,
         };
         write_gz_json(&tmp_path, &seg_data)?;
         fs::rename(&tmp_path, &final_path).map_err(|e| format!("rename warm seg: {e}"))?;
@@ -234,67 +245,81 @@ impl TieredStorage {
             file: seg_name,
             start_unix_ms: start_ms,
             end_unix_ms: end_ms,
-            procs: seg_data.procs.len(),
+            procs: procs_count,
             write_records,
             read_records,
-            net_records: seg_data.net_sessions.len(),
+            net_records,
             size_bytes,
         };
         let meta_json = serde_json::to_vec(&meta).map_err(|e| format!("meta json: {e}"))?;
-        fs::write(warm_dir.join(meta_name), meta_json).map_err(|e| format!("write meta: {e}"))?;
+        write_atomic_bytes(&warm_dir.join(meta_name), &meta_json)?;
+        self.warm_metas.push(meta.clone());
+        self.warm_metas.sort_by_key(|m| m.start_unix_ms);
         self.last_seg_end_ms = end_ms;
         self.last_flush_unix_ms = Some(end_ms);
         Ok(Some(meta))
     }
 
-    pub fn maintain(&self) {
+    pub fn maintain(&mut self) {
         let now_ms = unix_now_ms();
         let warm_cutoff = now_ms.saturating_sub(self.cfg.warm_retain_secs.saturating_mul(1000));
         let cold_cutoff = now_ms.saturating_sub(self.cfg.cold_retain_secs.saturating_mul(1000));
 
         // 1. Compact warm segments older than warm_retain into cold (strip read records)
-        let warm_metas = self.list_tier("warm");
-        for wm in warm_metas {
-            if wm.end_unix_ms < warm_cutoff {
-                let _ = self.compact_warm_to_cold(&wm);
-            }
+        let to_compact: Vec<SegmentMeta> = self
+            .warm_metas
+            .iter()
+            .filter(|wm| wm.end_unix_ms < warm_cutoff)
+            .cloned()
+            .collect();
+        for wm in to_compact {
+            let _ = self.compact_warm_to_cold(&wm);
         }
 
         // 2. Evict cold segments older than cold_retain
-        let cold_metas = self.list_tier("cold");
-        for cm in cold_metas {
-            if cm.end_unix_ms < cold_cutoff {
-                self.remove_segment("cold", &cm.file);
-            }
+        let to_evict: Vec<String> = self
+            .cold_metas
+            .iter()
+            .filter(|cm| cm.end_unix_ms < cold_cutoff)
+            .map(|cm| cm.file.clone())
+            .collect();
+        for file in to_evict {
+            self.remove_segment("cold", &file);
         }
 
         // 3. Enforce hard max disk usage (delete oldest cold first, then oldest warm)
         let mut total = self.total_disk_bytes();
         if total > self.cfg.max_disk_bytes {
-            let mut colds = self.list_tier("cold");
-            colds.sort_by_key(|m| m.start_unix_ms);
-            for m in colds {
+            let drop_colds: Vec<(String, u64)> = self
+                .cold_metas
+                .iter()
+                .map(|m| (m.file.clone(), m.size_bytes))
+                .collect();
+            for (file, sz) in drop_colds {
                 if total <= self.cfg.max_disk_bytes {
                     break;
                 }
-                self.remove_segment("cold", &m.file);
-                total = total.saturating_sub(m.size_bytes);
+                self.remove_segment("cold", &file);
+                total = total.saturating_sub(sz);
             }
         }
         if total > self.cfg.max_disk_bytes {
-            let mut warms = self.list_tier("warm");
-            warms.sort_by_key(|m| m.start_unix_ms);
-            for m in warms {
+            let drop_warms: Vec<(String, u64)> = self
+                .warm_metas
+                .iter()
+                .map(|m| (m.file.clone(), m.size_bytes))
+                .collect();
+            for (file, sz) in drop_warms {
                 if total <= self.cfg.max_disk_bytes {
                     break;
                 }
-                self.remove_segment("warm", &m.file);
-                total = total.saturating_sub(m.size_bytes);
+                self.remove_segment("warm", &file);
+                total = total.saturating_sub(sz);
             }
         }
     }
 
-    fn compact_warm_to_cold(&self, wm: &SegmentMeta) -> Result<(), String> {
+    fn compact_warm_to_cold(&mut self, wm: &SegmentMeta) -> Result<(), String> {
         let wp = self.cfg.dir.join("warm").join(&wm.file);
         let f = File::open(&wp).map_err(|e| format!("open warm seg: {e}"))?;
         let mut seg: SegmentData = serde_json::from_reader(GzDecoder::new(BufReader::new(f)))
@@ -324,62 +349,43 @@ impl TieredStorage {
             size_bytes,
         };
         let mj = serde_json::to_vec(&cm).map_err(|e| format!("cold meta json: {e}"))?;
-        fs::write(cold_dir.join(cold_meta_name), mj).map_err(|e| format!("write cold meta: {e}"))?;
+        write_atomic_bytes(&cold_dir.join(cold_meta_name), &mj)?;
+        self.cold_metas.push(cm);
+        self.cold_metas.sort_by_key(|m| m.start_unix_ms);
         self.remove_segment("warm", &wm.file);
         Ok(())
     }
 
-    fn remove_segment(&self, tier: &str, file_name: &str) {
+    fn remove_segment(&mut self, tier: &str, file_name: &str) {
         let dir = self.cfg.dir.join(tier);
         let _ = fs::remove_file(dir.join(file_name));
         let meta_name = file_name.replace(".json.gz", ".meta.json");
         let _ = fs::remove_file(dir.join(meta_name));
-    }
-
-    pub fn list_tier(&self, tier: &str) -> Vec<SegmentMeta> {
-        let dir = self.cfg.dir.join(tier);
-        let Ok(rd) = fs::read_dir(dir) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.ends_with(".meta.json"))
-                .unwrap_or(false)
-            {
-                if let Ok(bytes) = fs::read(&p) {
-                    if let Ok(meta) = serde_json::from_slice::<SegmentMeta>(&bytes) {
-                        out.push(meta);
-                    }
-                }
-            }
+        if tier == "warm" {
+            self.warm_metas.retain(|m| m.file != file_name);
+        } else {
+            self.cold_metas.retain(|m| m.file != file_name);
         }
-        out.sort_by_key(|m| m.start_unix_ms);
-        out
     }
 
     fn total_disk_bytes(&self) -> u64 {
         let cp = fs::metadata(self.checkpoint_path())
             .map(|m| m.len())
             .unwrap_or(0);
-        let w: u64 = self.list_tier("warm").iter().map(|m| m.size_bytes).sum();
-        let c: u64 = self.list_tier("cold").iter().map(|m| m.size_bytes).sum();
+        let w: u64 = self.warm_metas.iter().map(|m| m.size_bytes).sum();
+        let c: u64 = self.cold_metas.iter().map(|m| m.size_bytes).sum();
         cp + w + c
     }
 
     pub fn stats(&self) -> StorageStats {
-        let warms = self.list_tier("warm");
-        let colds = self.list_tier("cold");
-        let warm_bytes: u64 = warms.iter().map(|m| m.size_bytes).sum();
-        let cold_bytes: u64 = colds.iter().map(|m| m.size_bytes).sum();
+        let warm_bytes: u64 = self.warm_metas.iter().map(|m| m.size_bytes).sum();
+        let cold_bytes: u64 = self.cold_metas.iter().map(|m| m.size_bytes).sum();
         let checkpoint_bytes = fs::metadata(self.checkpoint_path())
             .map(|m| m.len())
             .unwrap_or(0);
         let mut oldest: Option<u64> = None;
         let mut newest: Option<u64> = None;
-        for m in warms.iter().chain(colds.iter()) {
+        for m in self.warm_metas.iter().chain(self.cold_metas.iter()) {
             oldest = Some(oldest.map_or(m.start_unix_ms, |x| x.min(m.start_unix_ms)));
             newest = Some(newest.map_or(m.end_unix_ms, |x| x.max(m.end_unix_ms)));
         }
@@ -389,9 +395,9 @@ impl TieredStorage {
             warm_retain_secs: self.cfg.warm_retain_secs,
             cold_retain_secs: self.cfg.cold_retain_secs,
             max_disk_bytes: self.cfg.max_disk_bytes,
-            warm_segments: warms.len(),
+            warm_segments: self.warm_metas.len(),
             warm_bytes,
-            cold_segments: colds.len(),
+            cold_segments: self.cold_metas.len(),
             cold_bytes,
             checkpoint_bytes,
             total_bytes: warm_bytes + cold_bytes + checkpoint_bytes,
@@ -409,14 +415,14 @@ impl TieredStorage {
         let end_ms = hot.generated_unix_ms;
         let start_ms = end_ms.saturating_sub(range_secs.saturating_mul(1000));
         let mut candidates: Vec<(&str, SegmentMeta)> = Vec::new();
-        for m in self.list_tier("cold") {
+        for m in &self.cold_metas {
             if m.end_unix_ms >= start_ms && m.start_unix_ms <= end_ms {
-                candidates.push(("cold", m));
+                candidates.push(("cold", m.clone()));
             }
         }
-        for m in self.list_tier("warm") {
+        for m in &self.warm_metas {
             if m.end_unix_ms >= start_ms && m.start_unix_ms <= end_ms {
-                candidates.push(("warm", m));
+                candidates.push(("warm", m.clone()));
             }
         }
         if candidates.is_empty() {
@@ -506,12 +512,61 @@ pub fn disabled_storage_stats() -> StorageStats {
     }
 }
 
+fn scan_tier(base: &Path, tier: &str) -> Vec<SegmentMeta> {
+    let dir = base.join(tier);
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.ends_with(".meta.json"))
+            .unwrap_or(false)
+        {
+            if let Ok(bytes) = fs::read(&p) {
+                if let Ok(meta) = serde_json::from_slice::<SegmentMeta>(&bytes) {
+                    out.push(meta);
+                }
+            }
+        }
+    }
+    out.sort_by_key(|m| m.start_unix_ms);
+    out
+}
+
+fn write_atomic_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    if let Err(e) = fs::write(&tmp, data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
 fn write_gz_json<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut enc = GzEncoder::new(BufWriter::new(f), Compression::fast());
-    serde_json::to_writer(&mut enc, val).map_err(|e| format!("encode json: {e}"))?;
-    let mut bw = enc.finish().map_err(|e| format!("finish gz: {e}"))?;
-    bw.flush().map_err(|e| format!("flush gz: {e}"))?;
+    if let Err(e) = serde_json::to_writer(&mut enc, val) {
+        let _ = fs::remove_file(path);
+        return Err(format!("encode json: {e}"));
+    }
+    let mut bw = match enc.finish() {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = fs::remove_file(path);
+            return Err(format!("finish gz: {e}"));
+        }
+    };
+    if let Err(e) = bw.flush() {
+        let _ = fs::remove_file(path);
+        return Err(format!("flush gz: {e}"));
+    }
     Ok(())
 }
 

@@ -10,6 +10,8 @@ use crate::daemon::StartupReport;
 use crate::storage::{disabled_storage_stats, unix_now_ms, StorageStats, TieredStorage};
 use crate::timeline::{DaemonStats, KernelStats, ProcView, SnapshotPayload, TimelineStore};
 use aya::maps::PerCpuArray;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -52,7 +54,17 @@ struct DataCache {
     at: Instant,
     key: (u64, Option<u64>, Option<u64>),
     data_js: Arc<Vec<u8>>,
+    data_js_gz: Arc<Vec<u8>>,
     svg: Arc<Vec<u8>>,
+    svg_gz: Arc<Vec<u8>>,
+}
+
+fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 5), Compression::fast());
+    if enc.write_all(raw).is_err() {
+        return Vec::new();
+    }
+    enc.finish().unwrap_or_default()
 }
 
 #[derive(Clone, Copy)]
@@ -297,38 +309,103 @@ fn trim_heap() {
     }
 }
 
+struct CachedLight {
+    data_js: Arc<Vec<u8>>,
+    data_js_gz: Arc<Vec<u8>>,
+    svg: Arc<Vec<u8>>,
+    svg_gz: Arc<Vec<u8>>,
+}
+
 fn get_cached_light(
     source: &SnapshotSource,
     tq: TimeQuery,
     cache: &Arc<Mutex<Option<DataCache>>>,
-) -> Result<(Arc<Vec<u8>>, Arc<Vec<u8>>), String> {
+) -> Result<CachedLight, String> {
     let key = (tq.range_secs, tq.start_ms, tq.end_ms);
     if let Ok(guard) = cache.lock() {
         if let Some(c) = guard.as_ref() {
             if c.key == key && c.at.elapsed() < Duration::from_secs(2) {
-                return Ok((Arc::clone(&c.data_js), Arc::clone(&c.svg)));
+                return Ok(CachedLight {
+                    data_js: Arc::clone(&c.data_js),
+                    data_js_gz: Arc::clone(&c.data_js_gz),
+                    svg: Arc::clone(&c.svg),
+                    svg_gz: Arc::clone(&c.svg_gz),
+                });
             }
         }
     }
     let snap = fetch_snapshot_tq(source, tq)?;
-    let data_js = Arc::new(build_report_data_js_range(&snap, tq.start_ms, tq.end_ms)?.into_bytes());
-    let svg = Arc::new(render_svg_from_snap(&snap).into_bytes());
+    let data_js_raw = build_report_data_js_range(&snap, tq.start_ms, tq.end_ms)?.into_bytes();
+    let data_js_gz = Arc::new(gzip_bytes(&data_js_raw));
+    let data_js = Arc::new(data_js_raw);
+    let svg_raw = render_svg_from_snap(&snap).into_bytes();
+    let svg_gz = Arc::new(gzip_bytes(&svg_raw));
+    let svg = Arc::new(svg_raw);
     drop(snap);
     if let Ok(mut guard) = cache.lock() {
         *guard = Some(DataCache {
             at: Instant::now(),
             key,
             data_js: Arc::clone(&data_js),
+            data_js_gz: Arc::clone(&data_js_gz),
             svg: Arc::clone(&svg),
+            svg_gz: Arc::clone(&svg_gz),
         });
     }
     trim_heap();
-    Ok((data_js, svg))
+    Ok(CachedLight {
+        data_js,
+        data_js_gz,
+        svg,
+        svg_gz,
+    })
 }
 
 fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    write_http_ext(stream, status, content_type, body, None, "no-store", false);
+}
+
+fn header_accepts_gzip(val: &str) -> bool {
+    for part in val.split(',') {
+        let mut segs = part.split(';');
+        let enc = segs.next().unwrap_or("").trim().to_ascii_lowercase();
+        if enc != "gzip" {
+            continue;
+        }
+        let mut disabled = false;
+        for param in segs {
+            let p = param.trim().to_ascii_lowercase();
+            if let Some(q) = p.strip_prefix("q=") {
+                if q.trim().parse::<f32>().ok() == Some(0.0) {
+                    disabled = true;
+                }
+            }
+        }
+        if !disabled {
+            return true;
+        }
+    }
+    false
+}
+
+fn write_http_ext(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    encoding: Option<&str>,
+    cache_control: &str,
+    vary_encoding: bool,
+) {
+    let mut extra = String::new();
+    if let Some(e) = encoding {
+        extra.push_str(&format!("Content-Encoding: {e}\r\n"));
+    }
+    if vary_encoding || encoding.is_some() {
+        extra.push_str("Vary: Accept-Encoding\r\n");
+    }
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Cache-Control: {cache_control}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -460,6 +537,7 @@ pub fn run_serve_with_source(
             // Read request headers (bounded count and line length)
             let mut content_len: usize = 0;
             let mut auth_header = String::new();
+            let mut accepts_gzip = false;
             for _ in 0..MAX_HTTP_HEADERS {
                 let Some(hline) = read_line_limited(&mut reader, MAX_HTTP_LINE) else {
                     break;
@@ -474,6 +552,8 @@ pub fn run_serve_with_source(
                         content_len = v.trim().parse::<usize>().unwrap_or(0).min(65_536);
                     } else if kl == "authorization" {
                         auth_header = v.trim().to_owned();
+                    } else if kl == "accept-encoding" {
+                        accepts_gzip = header_accepts_gzip(v);
                     }
                 }
             }
@@ -719,13 +799,28 @@ pub fn run_serve_with_source(
                     ),
                 },
                 "/report_data.js" => match get_cached_light(&source, tq, &cache) {
-                    Ok((data_js, _)) => {
-                        write_http(
-                            &mut stream,
-                            "200 OK",
-                            "application/javascript; charset=utf-8",
-                            &data_js,
-                        );
+                    Ok(c) => {
+                        if accepts_gzip && !c.data_js_gz.is_empty() {
+                            write_http_ext(
+                                &mut stream,
+                                "200 OK",
+                                "application/javascript; charset=utf-8",
+                                &c.data_js_gz,
+                                Some("gzip"),
+                                "private, max-age=2",
+                                true,
+                            );
+                        } else {
+                            write_http_ext(
+                                &mut stream,
+                                "200 OK",
+                                "application/javascript; charset=utf-8",
+                                &c.data_js,
+                                None,
+                                "private, max-age=2",
+                                true,
+                            );
+                        }
                     }
                     Err(e) => write_http(
                         &mut stream,
@@ -735,8 +830,28 @@ pub fn run_serve_with_source(
                     ),
                 },
                 "/process_timeline.svg" => match get_cached_light(&source, tq, &cache) {
-                    Ok((_, svg)) => {
-                        write_http(&mut stream, "200 OK", "image/svg+xml; charset=utf-8", &svg);
+                    Ok(c) => {
+                        if accepts_gzip && !c.svg_gz.is_empty() {
+                            write_http_ext(
+                                &mut stream,
+                                "200 OK",
+                                "image/svg+xml; charset=utf-8",
+                                &c.svg_gz,
+                                Some("gzip"),
+                                "private, max-age=2",
+                                true,
+                            );
+                        } else {
+                            write_http_ext(
+                                &mut stream,
+                                "200 OK",
+                                "image/svg+xml; charset=utf-8",
+                                &c.svg,
+                                None,
+                                "private, max-age=2",
+                                true,
+                            );
+                        }
                     }
                     Err(e) => write_http(
                         &mut stream,
@@ -749,12 +864,29 @@ pub fn run_serve_with_source(
                     Ok(snap) => {
                         let body = serde_json::to_vec(&snap).unwrap_or_default();
                         drop(snap);
-                        write_http(
-                            &mut stream,
-                            "200 OK",
-                            "application/json; charset=utf-8",
-                            &body,
-                        );
+                        if accepts_gzip && body.len() > 2048 {
+                            let gz = gzip_bytes(&body);
+                            if !gz.is_empty() {
+                                write_http_ext(
+                                    &mut stream,
+                                    "200 OK",
+                                    "application/json; charset=utf-8",
+                                    &gz,
+                                    Some("gzip"),
+                                    "no-store",
+                                    true,
+                                );
+                            } else {
+                                write_http(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
+                            }
+                        } else {
+                            write_http(
+                                &mut stream,
+                                "200 OK",
+                                "application/json; charset=utf-8",
+                                &body,
+                            );
+                        }
                         drop(body);
                         trim_heap();
                     }

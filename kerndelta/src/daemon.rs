@@ -500,6 +500,34 @@ pub fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         cfg.window_secs
     ));
 
+    const FLUSH_INTERVAL_NS: u64 = 300_000_000_000; // 5m warm segment + checkpoint
+    struct FlushJob {
+        snap: crate::timeline::SnapshotPayload,
+    }
+    let (flush_tx, flush_rx) = mpsc::sync_channel::<FlushJob>(1);
+    let storage_writer = Arc::clone(&storage_shared);
+    let writer_handle = thread::spawn(move || {
+        while let Ok(job) = flush_rx.recv() {
+            if let Ok(mut guard) = storage_writer.lock() {
+                if let Some(ts) = guard.as_mut() {
+                    let _ = ts.write_checkpoint(&job.snap);
+                    if let Ok(Some(meta)) = ts.seal_warm_segment(&job.snap) {
+                        eprintln!(
+                            "sealed warm segment {} ({} B, writes={} reads={} net={})",
+                            meta.file, meta.size_bytes, meta.write_records, meta.read_records, meta.net_records
+                        );
+                    }
+                    ts.maintain();
+                }
+            }
+            drop(job);
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+    });
+
     let mut last_tick_ns = boot_now_ns();
     let mut last_flush_ns = last_tick_ns;
     while RUNNING.load(Ordering::Relaxed) {
@@ -540,15 +568,21 @@ pub fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             last_tick_ns = now;
         }
 
-        if now.saturating_sub(last_flush_ns) >= 60_000_000_000 {
-            flush_storage(&store, &stats_shared, &storage_shared, cfg.window_secs, false);
+        if now.saturating_sub(last_flush_ns) >= FLUSH_INTERVAL_NS {
+            if let Some(snap) = snapshot_for_flush(&store, &stats_shared, &storage_shared, cfg.window_secs) {
+                let _ = flush_tx.try_send(FlushJob { snap });
+            }
             last_flush_ns = now;
         }
     }
 
-    // Final checkpoint & optional segment flush on graceful exit
+    // Final checkpoint & segment flush on graceful exit
     sd_notify("STOPPING=1\nSTATUS=flushing checkpoint\n");
-    flush_storage(&store, &stats_shared, &storage_shared, cfg.window_secs, true);
+    if let Some(snap) = snapshot_for_flush(&store, &stats_shared, &storage_shared, cfg.window_secs) {
+        let _ = flush_tx.send(FlushJob { snap });
+    }
+    drop(flush_tx);
+    let _ = writer_handle.join();
     let _ = ipc_handle.join();
     let _ = fs::remove_file(sock_path);
     if let Some(pf) = cfg.pid_file.as_deref() {
@@ -558,19 +592,18 @@ pub fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn flush_storage(
+fn snapshot_for_flush(
     store: &Arc<Mutex<TimelineStore>>,
     stats_shared: &Arc<Mutex<PerCpuArray<aya::maps::MapData, u64>>>,
     storage_shared: &Arc<Mutex<Option<TieredStorage>>>,
     window_secs: u64,
-    force_seal: bool,
-) {
+) -> Option<crate::timeline::SnapshotPayload> {
     let has_storage = storage_shared
         .lock()
         .map(|g| g.is_some())
         .unwrap_or(false);
     if !has_storage {
-        return;
+        return None;
     }
     let kernel = stats_shared
         .lock()
@@ -585,29 +618,7 @@ fn flush_storage(
             net_submitted: 0,
             mem_submitted: 0,
         });
-    let snap = match store.lock() {
-        Ok(mut st) => st.build_snapshot(window_secs, "", kernel),
-        Err(_) => return,
-    };
-    if let Ok(mut guard) = storage_shared.lock() {
-        if let Some(ts) = guard.as_mut() {
-            let _ = ts.write_checkpoint(&snap);
-            if force_seal || ts.should_seal_segment(unix_now_ms()) {
-                if let Ok(Some(meta)) = ts.seal_warm_segment(&snap) {
-                    eprintln!(
-                        "sealed warm segment {} ({} B, writes={} reads={} net={})",
-                        meta.file, meta.size_bytes, meta.write_records, meta.read_records, meta.net_records
-                    );
-                }
-            }
-            ts.maintain();
-        }
-    }
-    drop(snap);
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    store.lock().ok().map(|mut st| st.build_snapshot(window_secs, "", kernel))
 }
 
 fn handle_client(

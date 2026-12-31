@@ -796,6 +796,7 @@ const SHARED_CSS: &str = r##"
   .badge-purple { background: #291f42; color: #c4b5fd; }
   .badge-green { background: #123326; color: #6ee7b7; }
   .badge-blue { background: #172d47; color: #93c5fd; }
+  .badge-cyan { background: #0f2933; color: #67e8f9; border-color: #0e7490; }
 
   .btn-sep { width: 1px; height: 18px; background: #2b3748; margin: 0 2px; display: inline-block; }
   .filter-summary { padding: 6px 10px; font-size: 11px; color: var(--muted); border-bottom: 1px solid #19222e; background: #0f151d; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -941,10 +942,23 @@ let DATA = null;
 let procMap = new Map();
 let sigMap = new Map();
 let childrenMap = new Map();
+let filesByProc = new Map();
+let netsByPid = new Map();
+let memsByProc = new Map();
+function debounce(fn, wait = 120) {
+  let timer = null;
+  return function(...args) {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => fn.apply(this, args), wait);
+  };
+}
 function initDataMaps() {
   procMap = new Map(DATA.procs.map(p => [p.proc_id, p]));
   sigMap = new Map(DATA.signals.map(s => [s.proc_id, s]));
   childrenMap = new Map();
+  filesByProc = new Map();
+  netsByPid = new Map();
+  memsByProc = new Map();
   for (const p of DATA.procs) {
     const k = p.parent_proc_id && procMap.has(p.parent_proc_id) ? p.parent_proc_id : 0;
     if (!childrenMap.has(k)) childrenMap.set(k, []);
@@ -952,6 +966,21 @@ function initDataMaps() {
   }
   for (const arr of childrenMap.values()) {
     arr.sort((a, b) => a.birth_ts_ns - b.birth_ts_ns);
+  }
+  for (const fc of DATA.file_changes) {
+    let a = filesByProc.get(fc.proc_id);
+    if (!a) { a = []; filesByProc.set(fc.proc_id, a); }
+    a.push(fc);
+  }
+  for (const ns of DATA.net_sessions) {
+    let a = netsByPid.get(ns.pid);
+    if (!a) { a = []; netsByPid.set(ns.pid, a); }
+    a.push(ns);
+  }
+  for (const me of (DATA.mem_events || [])) {
+    let a = memsByProc.get(me.proc_id);
+    if (!a) { a = []; memsByProc.set(me.proc_id, a); }
+    a.push(me);
   }
 }
 
@@ -1018,6 +1047,23 @@ function tagClass(t) {
 }
 function memKindLabel(k) {
   return ({memfd_create:'内存文件',mmap_exec:'匿名可执行映射',mprotect_exec:'改为可执行',ptrace:'PTRACE注入',vm_writev:'跨进程写入'})[k] || k;
+}
+function cgroupBadge(p) {
+  if (!p || !p.cgroup_kind || p.cgroup_kind === 'host') return '';
+  const tip = esc(p.cgroup || '');
+  if (p.cgroup_kind === 'container') {
+    const lbl = p.container_id ? `容器:${esc(p.container_id)}` : '容器';
+    return `<span class="badge badge-cyan" title="${tip}">${lbl}</span>`;
+  }
+  if (p.cgroup_kind === 'service') {
+    return `<span class="badge" title="${tip}">服务</span>`;
+  }
+  return '';
+}
+function matchCgScope(p, scope) {
+  if (scope === 'container') return p.cgroup_kind === 'container';
+  if (scope === 'host') return !p.cgroup_kind || p.cgroup_kind === 'host' || p.cgroup_kind === 'service';
+  return true;
 }
 function renderMetaBar_UNUSED() {
   const el = document.getElementById('navMeta');
@@ -1089,8 +1135,8 @@ pub fn render_overview_html() -> String {
     <div class="sec-head">
       <div class="sec-title">重点变化进程排行</div>
       <div class="controls">
-        <a class="btn" href="tree.html">打开全局血缘树</a>
-        <a class="btn" href="trace.html">打开单进程回溯</a>
+        <a class="btn nav-link" data-page="tree.html" href="tree.html">打开全局血缘树</a>
+        <a class="btn nav-link" data-page="trace.html" href="trace.html">打开单进程回溯</a>
       </div>
     </div>
     <div class="table-wrap" style="max-height:300px">
@@ -1121,7 +1167,7 @@ pub fn render_overview_html() -> String {
       </div>
       <div class="controls">
         <button class="btn" id="onlyExtBtn" onclick="toggleOnlyExt()" style="display:none">仅外部</button>
-        <input id="detailSearch" type="search" placeholder="筛选当前明细" oninput="renderDetail()">
+        <input id="detailSearch" type="search" placeholder="筛选当前明细" oninput="onDetailSearch()">
       </div>
     </div>
     <div class="table-wrap" id="detailWrap"></div>
@@ -1223,8 +1269,8 @@ function renderMetrics() {
   const extNet = DATA.net_sessions.filter(n => n.proto !== 'unix' && n.direction === 'outbound' && isExtDst(n.dst)).length;
   const rssMb = (DATA.stats.rss_bytes / 1048576).toFixed(2);
   const cards = [
-    {k:'重点关注进程', v:highSig, c: highSig > 0 ? 'crit' : '', act: "location.href='trace.html?only_key=1'", tip:'打开单进程回溯并仅显示关键进程'},
-    {k:'进程节点', v:DATA.procs.length, c:'', act: "location.href='tree.html'", tip:'打开全局血缘树'},
+    {k:'重点关注进程', v:highSig, c: highSig > 0 ? 'crit' : '', act: "location.href=pageUrl('trace.html','only_key=1')", tip:'打开单进程回溯并仅显示关键进程'},
+    {k:'进程节点', v:DATA.procs.length, c:'', act: "location.href=pageUrl('tree.html')", tip:'打开全局血缘树'},
     {k:'文件增删改', v:DATA.total_write_records, c:'warn', act: "jumpDetail('files',{cats:'writes'})", tip:'跳转到文件记录并筛选增删改'},
     {k:'文件读取', v:DATA.total_read_records, c:'', act: "jumpDetail('files',{cats:'read'})", tip:'跳转到文件记录并筛选读取'},
     {k:'网络会话', v:DATA.net_sessions.length, c:'', act: "jumpDetail('net')", tip:'跳转到网络会话明细'},
@@ -1264,7 +1310,7 @@ function renderMetrics() {
     wrap.innerHTML = summary + `<table><thead><tr><th>时间</th><th>类型</th><th>进程</th><th>详情</th><th class="center">次数</th></tr></thead><tbody>` +
       (rows.length ? rows.map(m => {
         const cls = (m.rwx || m.kind === 'ptrace' || m.kind === 'vm_writev' || m.kind === 'memfd_create') ? 'badge-red' : 'badge-purple';
-        return `<tr class="click-row" onclick="location.href='trace.html?proc_id=${m.proc_id}'">
+        return `<tr class="click-row" onclick="location.href=pageUrl('trace.html','proc_id=${m.proc_id}')">
           <td class="mono nowrap">${fmtTime(m.first_ts_ns, true)}</td>
           <td class="nowrap"><span class="badge ${cls}">${memKindLabel(m.kind)}</span></td>
           <td class="mono nowrap">${esc(m.comm)} #${m.pid}</td>
@@ -1345,13 +1391,17 @@ function renderTopProcs() {
     if (!s || !s.has_key_change) return false;
     if (selectedBucket === -1 && rangeStart === DATA.t_min_ns && rangeEnd === DATA.t_max_ns) return true;
     const t = p.exec_ts_ns ?? p.birth_ts_ns;
-    return inRange(t) || DATA.file_changes.some(f => f.proc_id === p.proc_id && f.op !== 'read' && inRange(f.first_ts_ns)) || DATA.net_sessions.some(n => n.pid === p.pid && inRange(n.open_ts_ns));
+    if (inRange(t)) return true;
+    const pf = filesByProc.get(p.proc_id);
+    if (pf && pf.some(f => f.op !== 'read' && inRange(f.first_ts_ns))) return true;
+    const pn = netsByPid.get(p.pid);
+    return !!(pn && pn.some(n => inRange(n.open_ts_ns)));
   }).sort((a, b) => (sigMap.get(b.proc_id)?.score || 0) - (sigMap.get(a.proc_id)?.score || 0)).slice(0, 20);
   const tb = document.getElementById('topProcs');
   tb.innerHTML = list.length ? list.map(p => {
     const s = sigMap.get(p.proc_id);
-    const tags = s.tags.map(t => `<span class="badge ${tagClass(t)}">${esc(t)}</span>`).join(' ');
-    return `<tr class="click-row" onclick="location.href='trace.html?proc_id=${p.proc_id}'">
+    const tags = [cgroupBadge(p)].concat(s.tags.map(t => `<span class="badge ${tagClass(t)}">${esc(t)}</span>`)).filter(Boolean).join(' ');
+    return `<tr class="click-row" onclick="location.href=pageUrl('trace.html','proc_id=${p.proc_id}')">
       <td class="mono nowrap">${fmtTime(p.exec_ts_ns ?? p.birth_ts_ns)}</td>
       <td class="mono nowrap">${esc(p.comm)} #${p.pid}</td>
       <td class="mono path" title="${esc(p.cmdline || p.exec_path || '')}">${esc(p.cmdline || p.exec_path || '-')}</td>
@@ -1359,7 +1409,7 @@ function renderTopProcs() {
       <td class="mono center nowrap">${s.write_ops}</td>
       <td class="mono center nowrap">${s.net_ops}</td>
       <td class="mono center nowrap">${s.read_ops}</td>
-      <td class="center nowrap"><a class="btn" href="trace.html?proc_id=${p.proc_id}" onclick="event.stopPropagation()">回溯</a></td>
+      <td class="center nowrap"><a class="btn" href="${pageUrl('trace.html', 'proc_id=' + p.proc_id)}" onclick="event.stopPropagation()">回溯</a></td>
     </tr>`;
   }).join('') : '<tr><td colspan="8" class="muted">当前时间段无重点变化进程</td></tr>';
 }
@@ -1396,6 +1446,10 @@ function updateFileCounts(q) {
   return {cnt, total};
 }
 
+let detailLimit = 200;
+const onDetailSearch = debounce(() => { detailLimit = 200; renderDetail(); }, 120);
+function loadMoreDetail() { detailLimit += 300; renderDetail(); }
+
 function renderDetail() {
   syncFileCatButtons();
   const wrap = document.getElementById('detailWrap');
@@ -1413,26 +1467,29 @@ function renderDetail() {
     const extraParts = [`类型：${catDesc}`];
     if (onlyMerged) extraParts.push('仅合并');
     if (q) extraParts.push(`关键字：${q}`);
-    const shown = Math.min(rows.length, 800);
+    const shown = Math.min(rows.length, detailLimit);
     const trimNote = (fileCats.has('read') && DATA.reads_trimmed)
       ? ` | 读取已加载最近 ${DATA.file_changes.filter(x=>x.op==='read').length}/${DATA.total_read_records} 条`
       : '';
-    const capNote = rows.length > 800 ? ` | 表格截断展示前 800 条` : '';
+    const capNote = rows.length > shown ? ` | 当前显示前 ${shown} 条` : '';
     const summary = `<div class="filter-summary mono"><span>匹配 ${rows.length} / ${total} 条${capNote}${trimNote}</span><span>${esc(extraParts.join(' | '))}</span></div>`;
+    const moreBtn = rows.length > shown
+      ? `<div style="padding:10px;text-align:center"><button class="btn" onclick="loadMoreDetail()">加载更多（剩余 ${rows.length - shown} 条）</button></div>`
+      : '';
 
     wrap.innerHTML = summary + `<table><thead><tr><th>时间</th><th>操作</th><th>进程</th><th>路径</th><th class="num">次数</th></tr></thead><tbody>` +
       (rows.length ? rows.slice(0, shown).map(fc => {
         const target = fc.aux_path ? `${fc.path} -> ${fc.aux_path}` : fc.path;
         const cat = opCategory(fc.op);
         const cls = cat === 'delete' ? 'badge-red' : (cat === 'create' ? 'badge-green' : (cat === 'read' ? 'badge-blue' : 'badge-amber'));
-        return `<tr class="click-row" onclick="location.href='trace.html?proc_id=${fc.proc_id}'">
+        return `<tr class="click-row" onclick="location.href=pageUrl('trace.html','proc_id=${fc.proc_id}')">
           <td class="mono nowrap">${fmtTime(fc.first_ts_ns, true)}</td>
           <td class="nowrap"><span class="badge ${cls}">${opLabel(fc.op)}</span></td>
           <td class="mono nowrap">${esc(fc.comm)} #${fc.pid}</td>
           <td class="mono path">${esc(target)}</td>
           <td class="mono num nowrap">${fc.count}</td>
         </tr>`;
-      }).join('') : '<tr><td colspan="5" class="muted">当前筛选与时间段下无匹配记录</td></tr>') + `</tbody></table>`;
+      }).join('') : '<tr><td colspan="5" class="muted">当前筛选与时间段下无匹配记录</td></tr>') + `</tbody></table>` + moreBtn;
   } else if (activeTab === 'net') {
     const rows = DATA.net_sessions.filter(ns => {
       if (onlyExt && !(ns.proto !== 'unix' && ns.direction === 'outbound' && isExtDst(ns.dst))) return false;
@@ -1445,7 +1502,7 @@ function renderDetail() {
       (rows.length ? rows.map(ns => {
         const ext = ns.proto !== 'unix' && ns.direction === 'outbound' && isExtDst(ns.dst);
         const owner = DATA.procs.find(p => p.pid === ns.pid);
-        const click = owner ? `onclick="location.href='trace.html?proc_id=${owner.proc_id}'"` : '';
+        const click = owner ? `onclick="location.href=pageUrl('trace.html','proc_id=${owner.proc_id}')"` : '';
         return `<tr class="click-row" ${click}>
           <td class="mono nowrap">${fmtTime(ns.open_ts_ns, true)}</td>
           <td class="mono nowrap">${ns.close_ts_ns ? fmtTime(ns.close_ts_ns, true) : '-'}</td>
@@ -1512,6 +1569,14 @@ pub fn render_tree_html() -> String {
         <a class="nav-link active" data-page="tree.html" href="tree.html">全局血缘树</a>
         <a class="nav-link" data-page="trace.html" href="trace.html">单进程回溯</a>
       </div>
+      <div class="controls" style="margin-left:8px">
+        <button class="btn" data-range="15m" onclick="switchRange('15m')">15m</button>
+        <button class="btn" data-range="1h" onclick="switchRange('1h')">1h</button>
+        <button class="btn" data-range="6h" onclick="switchRange('6h')">6h</button>
+        <button class="btn" data-range="24h" onclick="switchRange('24h')">24h</button>
+        <button class="btn" data-range="7d" onclick="switchRange('7d')">7d</button>
+        <button class="btn" id="btnResetRange" onclick="switchRange('15m')" style="display:none">重置</button>
+      </div>
     </div>
     <div class="meta mono" id="navMeta"></div>
   </div>
@@ -1520,7 +1585,7 @@ pub fn render_tree_html() -> String {
     <div class="sec-head">
       <div class="sec-title">全局进程血缘树 <span class="muted mono" id="treeStats"></span></div>
       <div class="controls">
-        <input id="treeSearch" type="search" placeholder="搜索 PID / 进程名 / 可执行文件" oninput="renderTree()">
+        <input id="treeSearch" type="search" placeholder="搜索 PID / 进程名 / 可执行文件" oninput="onTreeSearch()">
         <button class="btn" id="onlyKeyBtn" onclick="toggleOnlyKey()">仅看关键链路</button>
         <button class="btn" onclick="expandAll()">全部展开</button>
         <button class="btn" onclick="collapseDeep()">折叠深层</button>
@@ -1547,7 +1612,7 @@ function hasKeyDescendant(id, memo) {{
 function matchesSearch(p, q, memo) {{
   if (!q) return true;
   if (memo.has(p.proc_id)) return memo.get(p.proc_id);
-  const selfOk = `${{p.pid}} ${{p.comm}} ${{p.exec_path}} ${{p.cmdline || ''}}`.toLowerCase().includes(q);
+  const selfOk = `${{p.pid}} ${{p.comm}} ${{p.exec_path}} ${{p.cmdline || ''}} ${{p.cgroup || ''}} ${{p.container_id || ''}}`.toLowerCase().includes(q);
   let anyChild = false;
   for (const c of (childrenMap.get(p.proc_id) || [])) {{
     if (matchesSearch(c, q, memo)) anyChild = true;
@@ -1579,6 +1644,7 @@ function collapseDeep() {{
   renderTree();
 }}
 
+const onTreeSearch = debounce(() => renderTree(), 120);
 function renderTree() {{
   const q = document.getElementById('treeSearch').value.trim().toLowerCase();
   const keyMemo = new Map();
@@ -1605,7 +1671,7 @@ function renderTree() {{
     const tStr = fmtTime(p.exec_ts_ns ?? p.birth_ts_ns);
     const statusCls = p.exit_ts_ns ? 'badge' : 'badge badge-green';
     const statusTxt = p.exit_ts_ns ? '已退出' : '存活';
-    const tags = s.tags.map(t => `<span class="badge ${{tagClass(t)}}">${{esc(t)}}</span>`).join('');
+    const tags = cgroupBadge(p) + s.tags.map(t => `<span class="badge ${{tagClass(t)}}">${{esc(t)}}</span>`).join('');
     rows.push(`<div class="tree-row ${{sev}}">
       ${{guides}}${{toggle}}
       <span class="mono muted">${{tStr}}</span>
@@ -1618,7 +1684,7 @@ function renderTree() {{
         ${{s.write_ops ? `<span class="badge badge-amber">改:${{s.write_ops}}</span>` : ''}}
         ${{s.net_ops ? `<span class="badge badge-purple">网:${{s.net_ops}}</span>` : ''}}
         ${{s.read_ops ? `<span class="badge badge-blue">读:${{s.read_ops}}</span>` : ''}}
-        <a class="btn" href="trace.html?proc_id=${{p.proc_id}}">回溯</a>
+        <a class="btn" href="${{pageUrl('trace.html', 'proc_id=' + p.proc_id)}}">回溯</a>
       </span>
     </div>`);
     if (!isCollapsed) {{
@@ -1703,6 +1769,14 @@ pub fn render_trace_html() -> String {
         <a class="nav-link" data-page="tree.html" href="tree.html">全局血缘树</a>
         <a class="nav-link active" data-page="trace.html" href="trace.html">单进程回溯</a>
       </div>
+      <div class="controls" style="margin-left:8px">
+        <button class="btn" data-range="15m" onclick="switchRange('15m')">15m</button>
+        <button class="btn" data-range="1h" onclick="switchRange('1h')">1h</button>
+        <button class="btn" data-range="6h" onclick="switchRange('6h')">6h</button>
+        <button class="btn" data-range="24h" onclick="switchRange('24h')">24h</button>
+        <button class="btn" data-range="7d" onclick="switchRange('7d')">7d</button>
+        <button class="btn" id="btnResetRange" onclick="switchRange('15m')" style="display:none">重置</button>
+      </div>
     </div>
     <div class="meta mono" id="navMeta"></div>
   </div>
@@ -1712,11 +1786,14 @@ pub fn render_trace_html() -> String {
       <div class="sec-head">
         <div class="sec-title">切换进程 <span class="muted mono" id="procCount"></span></div>
         <div class="controls">
+          <button class="btn active" data-cgs="all" onclick="setCgScope('all', this)">全部</button>
+          <button class="btn" data-cgs="container" onclick="setCgScope('container', this)">容器</button>
+          <button class="btn" data-cgs="host" onclick="setCgScope('host', this)">宿主机</button>
           <button class="btn" id="onlyKeyBtn" onclick="toggleOnlyKey()">仅关键</button>
         </div>
       </div>
       <div style="padding:8px 10px;border-bottom:1px solid var(--line);flex-shrink:0;">
-        <input id="procSearch" type="search" placeholder="搜索 PID / 进程名 / 路径" oninput="renderList()" style="width:100%;">
+        <input id="procSearch" type="search" placeholder="搜索 PID / 进程名 / 路径" oninput="onProcSearch()" style="width:100%;">
       </div>
       <div class="proc-list" id="procList"></div>
     </div>
@@ -1737,8 +1814,15 @@ pub fn render_trace_html() -> String {
 
 <script>{SHARED_JS}
 let onlyKey = true;
+let cgScope = 'all';
 let storyFilter = 'key';
 let selectedProcId = null;
+
+function setCgScope(scope, el) {{
+  cgScope = scope;
+  document.querySelectorAll('[data-cgs]').forEach(b => b.classList.toggle('active', b === el));
+  renderList();
+}}
 
 function initSelected() {{
   const params = new URLSearchParams(location.search);
@@ -1763,8 +1847,12 @@ function toggleOnlyKey() {{
   renderList();
 }}
 
+let storyLimit = 200;
+const onProcSearch = debounce(() => renderList(), 120);
+function loadMoreStory() {{ storyLimit += 300; renderStory(); }}
 function setFilter(f, el) {{
   storyFilter = f;
+  storyLimit = 200;
   document.querySelectorAll('[data-sf]').forEach(b => b.classList.remove('active'));
   el.classList.add('active');
   renderStory();
@@ -1772,7 +1860,8 @@ function setFilter(f, el) {{
 
 function pickProc(id) {{
   selectedProcId = id;
-  history.replaceState(null, '', `trace.html?proc_id=${{id}}`);
+  storyLimit = 200;
+  history.replaceState(null, '', pageUrl('trace.html', `proc_id=${{id}}`));
   renderList();
   renderStory();
 }}
@@ -1781,8 +1870,9 @@ function renderList() {{
   const q = document.getElementById('procSearch').value.trim().toLowerCase();
   const list = DATA.procs.filter(p => {{
     const s = sigMap.get(p.proc_id);
+    if (!matchCgScope(p, cgScope) && p.proc_id !== selectedProcId) return false;
     if (onlyKey && !(s && s.has_key_change) && p.proc_id !== selectedProcId) return false;
-    if (q && !`${{p.pid}} ${{p.comm}} ${{p.exec_path}} ${{p.cmdline || ''}}`.toLowerCase().includes(q)) return false;
+    if (q && !`${{p.pid}} ${{p.comm}} ${{p.exec_path}} ${{p.cmdline || ''}} ${{p.cgroup || ''}} ${{p.container_id || ''}}`.toLowerCase().includes(q)) return false;
     return true;
   }}).sort((a, b) => {{
     const sa = sigMap.get(a.proc_id)?.score || 0;
@@ -1805,7 +1895,7 @@ function renderList() {{
         <span class="muted mono nowrap">${{fmtTime(p.exec_ts_ns ?? p.birth_ts_ns)}}</span>
       </div>
       <div class="pi-mid mono" title="${{esc(p.cmdline || p.exec_path || '')}}">${{esc(p.cmdline || p.exec_path || '-')}}</div>
-      <div class="pi-tags">${{badges || '<span class="badge">常规</span>'}}</div>
+      <div class="pi-tags">${{cgroupBadge(p)}}${{badges || '<span class="badge">常规</span>'}}</div>
     </div>`;
   }}).join('') : '<div class="muted" style="padding:14px">无匹配进程</div>';
 }}
@@ -1845,7 +1935,7 @@ function renderStory() {{
   const kids = childrenMap.get(p.proc_id) || [];
   const kidsHtml = kids.length
     ? `<div class="children-strip"><span class="muted">子进程 ${{kids.length}}：</span>` +
-      kids.slice(0, 24).map(k => `<a class="btn mono" href="trace.html?proc_id=${{k.proc_id}}" onclick="event.preventDefault();pickProc(${{k.proc_id}})">${{esc(k.comm)}}#${{k.pid}}</a>`).join('') +
+      kids.slice(0, 24).map(k => `<a class="btn mono" href="${{pageUrl('trace.html', 'proc_id=' + k.proc_id)}}" onclick="event.preventDefault();pickProc(${{k.proc_id}})">${{esc(k.comm)}}#${{k.pid}}</a>`).join('') +
       (kids.length > 24 ? `<span class="muted">另 ${{kids.length - 24}} 个见血缘树</span>` : '') +
       `</div>`
     : '';
@@ -1853,8 +1943,7 @@ function renderStory() {{
   const items = [];
   if (!p.from_proc_scan) items.push({{ts:p.birth_ts_ns, kind:'exec', tag:'创建', cls:'badge-green', detail:`进程创建，父 PID ${{p.ppid}}`, extra:''}});
   if (p.exec_ts_ns) items.push({{ts:p.exec_ts_ns, kind:'exec', tag:'EXEC', cls:'badge-green', detail:`执行 ${{p.cmdline || p.exec_path || p.comm}}`, extra:''}});
-  for (const fc of DATA.file_changes) {{
-    if (fc.proc_id !== p.proc_id) continue;
+  for (const fc of (filesByProc.get(p.proc_id) || [])) {{
     const isRead = fc.op === 'read';
     const isDanger = fc.op === 'unlink' || fc.op === 'rmdir' || fc.op === 'rename';
     const target = fc.aux_path ? `${{fc.path}} -> ${{fc.aux_path}}` : fc.path;
@@ -1867,8 +1956,7 @@ function renderStory() {{
       extra: fc.count > 1 ? `合并 ${{fc.count}} 次` : ''
     }});
   }}
-  for (const ns of DATA.net_sessions) {{
-    if (ns.pid !== p.pid) continue;
+  for (const ns of (netsByPid.get(p.pid) || [])) {{
     const ext = ns.proto !== 'unix' && ns.direction === 'outbound' && isExtDst(ns.dst);
     items.push({{
       ts: ns.open_ts_ns,
@@ -1879,8 +1967,7 @@ function renderStory() {{
       extra: `${{stateLabel(ns.state)}}${{ns.duration_ms != null ? ` | ${{ns.duration_ms.toFixed(1)}}ms` : ''}}`
     }});
   }}
-  for (const me of (DATA.mem_events || [])) {{
-    if (me.proc_id !== p.proc_id) continue;
+  for (const me of (memsByProc.get(p.proc_id) || [])) {{
     const danger = me.rwx || me.kind === 'ptrace' || me.kind === 'vm_writev' || me.kind === 'memfd_create';
     items.push({{
       ts: me.first_ts_ns,
@@ -1903,15 +1990,20 @@ function renderStory() {{
     return true;
   }}).sort((a, b) => a.ts - b.ts);
 
-  const tagsHtml = sig.tags.map(t => `<span class="badge ${{tagClass(t)}}">${{esc(t)}}</span>`).join(' ');
+  const tagsHtml = [cgroupBadge(p)].concat(sig.tags.map(t => `<span class="badge ${{tagClass(t)}}">${{esc(t)}}</span>`)).filter(Boolean).join(' ');
+  const cgLine = p.cgroup ? ` | cgroup ${{esc(p.cgroup)}}` : '';
   const lifeTxt = p.exit_ts_ns ? `已退出，存活 ${{Math.max(0, (p.exit_ts_ns - p.birth_ts_ns)/1e6).toFixed(1)}}ms` : '存活中';
-  const tlHtml = filtered.length
-    ? filtered.map(it => `<div class="tl-item k-${{it.kind}}">
+  const tlShown = filtered.slice(0, storyLimit);
+  const tlMore = filtered.length > tlShown.length
+    ? `<div style="padding:10px 0 4px 26px"><button class="btn" onclick="loadMoreStory()">加载更多（剩余 ${{filtered.length - tlShown.length}} 条）</button></div>`
+    : '';
+  const tlHtml = tlShown.length
+    ? tlShown.map(it => `<div class="tl-item k-${{it.kind}}">
         <span class="tl-ts mono">${{fmtTime(it.ts, true)}}</span>
         <span><span class="badge ${{it.cls}}">${{esc(it.tag)}}</span></span>
         <span class="tl-detail mono">${{esc(it.detail)}}</span>
         <span class="tl-extra mono">${{esc(it.extra)}}</span>
-      </div>`).join('')
+      </div>`).join('') + tlMore
     : '<div class="muted" style="padding:12px 0">当前筛选下无行为记录</div>';
 
   wrap.innerHTML = `
@@ -1919,7 +2011,7 @@ function renderStory() {{
     <div class="story-head">
       <div>
         <div class="story-title mono">${{esc(p.comm)}} #${{p.pid}}</div>
-        <div class="story-sub mono">${{esc(p.exec_path || '-')}} | UID ${{p.uid}} | ${{lifeTxt}} | 增删改 ${{sig.write_ops}} | 网络 ${{sig.net_ops}} | 读取 ${{sig.read_ops}}</div>
+        <div class="story-sub mono">${{esc(p.exec_path || '-')}} | UID ${{p.uid}} | ${{lifeTxt}} | 增删改 ${{sig.write_ops}} | 网络 ${{sig.net_ops}} | 读取 ${{sig.read_ops}}${{cgLine}}</div>
         ${{p.cmdline ? `<div class="mono" style="margin-top:6px;padding:6px 8px;background:#0d1219;border:1px solid #222d3c;border-radius:4px;font-size:12px;color:#e2e8f0;word-break:break-all;">${{esc(p.cmdline)}}</div>` : ''}}
       </div>
       <div class="pi-tags">${{tagsHtml || '<span class="badge">常规活动</span>'}}</div>
