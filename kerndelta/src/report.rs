@@ -79,7 +79,7 @@ pub fn write_reports(snap: &SnapshotPayload, out_dir: &str) -> Result<(), String
         .map_err(|e| format!("write process_timeline.svg: {e}"))?;
 
     // 6. Shared report_data.js (works cleanly via file:// with zero CORS and no JSON duplication)
-    let data_js = build_report_data_js_with_signals(snap, &signals)?;
+    let data_js = build_report_data_js_with_signals(snap, &signals, None, None)?;
     fs::write(dir.join("report_data.js"), &data_js)
         .map_err(|e| format!("write report_data.js: {e}"))?;
 
@@ -94,16 +94,22 @@ pub fn write_reports(snap: &SnapshotPayload, out_dir: &str) -> Result<(), String
     Ok(())
 }
 
-pub fn build_report_data_js(snap: &SnapshotPayload) -> Result<String, String> {
+pub fn build_report_data_js_range(
+    snap: &SnapshotPayload,
+    query_start_ms: Option<u64>,
+    query_end_ms: Option<u64>,
+) -> Result<String, String> {
     let signals = compute_signals(snap);
-    build_report_data_js_with_signals(snap, &signals)
+    build_report_data_js_with_signals(snap, &signals, query_start_ms, query_end_ms)
 }
 
 fn build_report_data_js_with_signals(
     snap: &SnapshotPayload,
     signals: &HashMap<u64, ProcSignalView>,
+    query_start_ms: Option<u64>,
+    query_end_ms: Option<u64>,
 ) -> Result<String, String> {
-    let data_json = build_embedded_data_json(snap, signals)?;
+    let data_json = build_embedded_data_json(snap, signals, query_start_ms, query_end_ms)?;
     Ok(format!("window.SNAP_DATA = {data_json};\n"))
 }
 
@@ -394,8 +400,17 @@ fn xml_escape(s: &str) -> String {
 fn build_embedded_data_json(
     snap: &SnapshotPayload,
     signals: &HashMap<u64, ProcSignalView>,
+    query_start_ms: Option<u64>,
+    query_end_ms: Option<u64>,
 ) -> Result<String, String> {
     let (t_min, t_max) = active_time_bounds(snap);
+    let q_end_ms = query_end_ms.unwrap_or(snap.generated_unix_ms);
+    let q_start_ms = query_start_ms.unwrap_or_else(|| q_end_ms.saturating_sub(snap.window_secs.saturating_mul(1000)));
+    let window_merged_events: u64 = snap
+        .file_changes
+        .iter()
+        .map(|fc| fc.count.saturating_sub(1))
+        .sum();
     let mut writes: Vec<&FileChangeView> = Vec::new();
     let mut reads: Vec<&FileChangeView> = Vec::new();
     for fc in &snap.file_changes {
@@ -426,6 +441,9 @@ fn build_embedded_data_json(
         boot_now_ns: u64,
         t_min_ns: u64,
         t_max_ns: u64,
+        query_start_ms: u64,
+        query_end_ms: u64,
+        custom_range: bool,
         window_secs: u64,
         prefix_filter: &'a str,
         stats: &'a crate::timeline::DaemonStats,
@@ -437,6 +455,7 @@ fn build_embedded_data_json(
         log_deltas: &'a [crate::timeline::LogDeltaView],
         total_write_records: usize,
         total_read_records: usize,
+        window_merged_events: u64,
         reads_trimmed: bool,
     }
 
@@ -445,6 +464,9 @@ fn build_embedded_data_json(
         boot_now_ns: snap.boot_now_ns,
         t_min_ns: t_min,
         t_max_ns: t_max,
+        query_start_ms: q_start_ms,
+        query_end_ms: q_end_ms,
+        custom_range: query_start_ms.is_some() && query_end_ms.is_some(),
         window_secs: snap.window_secs,
         prefix_filter: &snap.prefix_filter,
         stats: &snap.stats,
@@ -456,6 +478,7 @@ fn build_embedded_data_json(
         log_deltas: &snap.log_deltas,
         total_write_records: writes.len(),
         total_read_records: total_reads,
+        window_merged_events,
         reads_trimmed,
     };
 
@@ -797,6 +820,7 @@ const SHARED_CSS: &str = r##"
   .hist-axis { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); padding-top: 4px; }
   .legend { display: flex; gap: 12px; font-size: 11px; color: var(--muted); align-items: center; }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; }
+  .dt-input { color-scheme: dark; background: #0f1621; border: 1px solid var(--line); color: var(--fg); border-radius: 5px; padding: 3px 6px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   pre { margin: 0; padding: 12px; background: #0d1219; color: #cbd5e1; overflow-x: auto; max-height: 360px; font-size: 12px; line-height: 1.45; }
 "##;
 
@@ -805,32 +829,86 @@ function getRangeParam() {
   const r = new URLSearchParams(location.search).get('range');
   return ['15m','1h','6h','24h','7d'].includes(r) ? r : '15m';
 }
+function getCustomRangeParams() {
+  const sp = new URLSearchParams(location.search);
+  const s = Number(sp.get('start_ms'));
+  const e = Number(sp.get('end_ms'));
+  if (Number.isFinite(s) && Number.isFinite(e) && s > 0 && e > s) {
+    return { startMs: Math.floor(s), endMs: Math.floor(e) };
+  }
+  return null;
+}
+function toLocalInputVal(ms) {
+  const d = new Date(ms);
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
 function rangeLabelZh(r) {
   return ({'15m':'近 15 分钟','1h':'近 1 小时','6h':'近 6 小时','24h':'近 24 小时','7d':'近 7 天'})[r] || r;
 }
 function pageUrl(page, extra = '') {
-  const r = getRangeParam();
+  const cr = getCustomRangeParams();
   const q = [];
-  if (r !== '15m') q.push(`range=${r}`);
+  if (cr) {
+    q.push(`start_ms=${cr.startMs}`, `end_ms=${cr.endMs}`);
+  } else {
+    const r = getRangeParam();
+    if (r !== '15m') q.push(`range=${r}`);
+  }
   if (extra) q.push(extra);
   return q.length ? `${page}?${q.join('&')}` : page;
 }
 function syncNavLinks() {
+  const cr = getCustomRangeParams();
   const r = getRangeParam();
   document.querySelectorAll('.nav-link').forEach(a => {
     const base = a.getAttribute('data-page');
     if (base) a.href = pageUrl(base);
   });
   document.querySelectorAll('[data-range]').forEach(b => {
-    b.classList.toggle('active', b.getAttribute('data-range') === r);
+    b.classList.toggle('active', !cr && b.getAttribute('data-range') === r);
   });
+  const sEl = document.getElementById('customStart');
+  const eEl = document.getElementById('customEnd');
+  const rst = document.getElementById('btnResetRange');
+  if (sEl && eEl) {
+    if (cr) {
+      sEl.value = toLocalInputVal(cr.startMs);
+      eEl.value = toLocalInputVal(cr.endMs);
+    } else if (DATA && DATA.query_start_ms && DATA.query_end_ms) {
+      sEl.value = toLocalInputVal(DATA.query_start_ms);
+      eEl.value = toLocalInputVal(DATA.query_end_ms);
+    }
+  }
+  if (rst) rst.style.display = cr ? '' : 'none';
 }
 function switchRange(r) {
   const params = new URLSearchParams(location.search);
+  params.delete('start_ms');
+  params.delete('end_ms');
   if (r === '15m') params.delete('range');
   else params.set('range', r);
   const qs = params.toString();
   location.href = qs ? `${location.pathname}?${qs}` : location.pathname;
+}
+function applyCustomRange() {
+  const sEl = document.getElementById('customStart');
+  const eEl = document.getElementById('customEnd');
+  if (!sEl || !eEl || !sEl.value || !eEl.value) {
+    alert('请选择完整的开始与结束时间');
+    return;
+  }
+  const sMs = new Date(sEl.value).getTime();
+  const eMs = new Date(eEl.value).getTime();
+  if (!Number.isFinite(sMs) || !Number.isFinite(eMs) || eMs <= sMs) {
+    alert('结束时间必须晚于开始时间');
+    return;
+  }
+  const params = new URLSearchParams(location.search);
+  params.delete('range');
+  params.set('start_ms', String(Math.floor(sMs)));
+  params.set('end_ms', String(Math.floor(eMs)));
+  location.href = `${location.pathname}?${params.toString()}`;
 }
 function renderMetaBar() {
   syncNavLinks();
@@ -838,14 +916,24 @@ function renderMetaBar() {
   if (!el) return;
   const pf = DATA.prefix_filter || '全部非伪文件系统';
   const targetMin = Math.round(DATA.stats.window_secs / 60);
-  const qStartNs = DATA.boot_now_ns - DATA.window_secs * 1e9;
-  const qEndNs = DATA.boot_now_ns;
-  el.textContent = `热窗口 ${targetMin}m | 查询 ${fmtDateTime(qStartNs, false, true)} 至 ${fmtDateTime(qEndNs, false, true)} | 实际数据 ${fmtTime(DATA.t_min_ns)} 至 ${fmtTime(DATA.t_max_ns)} | 过滤：${pf}`;
+  const qStartMs = DATA.query_start_ms || (DATA.generated_unix_ms - DATA.window_secs * 1000);
+  const qEndMs = DATA.query_end_ms || DATA.generated_unix_ms;
+  const tag = DATA.custom_range ? '自定义窗口' : `热窗口 ${targetMin}m`;
+  el.textContent = `${tag} | 查询 ${fmtMsDateTime(qStartMs, true)} 至 ${fmtMsDateTime(qEndMs, true)} | 实际数据 ${fmtTime(DATA.t_min_ns)} 至 ${fmtTime(DATA.t_max_ns)} | 过滤：${pf}`;
 }
 function loadSnapData(cb) {
+  const cr = getCustomRangeParams();
   const r = getRangeParam();
   const s = document.createElement('script');
-  s.src = (r === '15m' || location.protocol === 'file:') ? 'report_data.js' : `report_data.js?range=${encodeURIComponent(r)}`;
+  if (location.protocol === 'file:') {
+    s.src = 'report_data.js';
+  } else if (cr) {
+    s.src = `report_data.js?start_ms=${cr.startMs}&end_ms=${cr.endMs}`;
+  } else if (r === '15m') {
+    s.src = 'report_data.js';
+  } else {
+    s.src = `report_data.js?range=${encodeURIComponent(r)}`;
+  }
   s.onload = () => { DATA = window.SNAP_DATA; initDataMaps(); cb(); };
   document.head.appendChild(s);
 }
@@ -872,9 +960,20 @@ function wallMs(tsNs) {
 }
 function is_cross_day() {
   if (!DATA) return false;
-  const a = new Date(wallMs(DATA.boot_now_ns - DATA.window_secs * 1e9));
-  const b = new Date(wallMs(DATA.boot_now_ns));
+  const sMs = DATA.query_start_ms || (DATA.generated_unix_ms - DATA.window_secs * 1000);
+  const eMs = DATA.query_end_ms || DATA.generated_unix_ms;
+  const a = new Date(sMs);
+  const b = new Date(eMs);
   return a.getFullYear() !== b.getFullYear() || a.getMonth() !== b.getMonth() || a.getDate() !== b.getDate();
+}
+function fmtMsDateTime(ms, forceDate = false) {
+  const d = new Date(ms);
+  const p = n => String(n).padStart(2, '0');
+  const hms = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  if (forceDate || is_cross_day()) {
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${hms}`;
+  }
+  return hms;
 }
 function fmtDateTime(tsNs, withMs = false, forceDate = false) {
   const d = new Date(wallMs(tsNs));
@@ -952,6 +1051,11 @@ pub fn render_overview_html() -> String {
         <button class="btn" data-range="6h" onclick="switchRange('6h')">6h</button>
         <button class="btn" data-range="24h" onclick="switchRange('24h')">24h</button>
         <button class="btn" data-range="7d" onclick="switchRange('7d')">7d</button>
+        <input id="customStart" class="dt-input" type="datetime-local" step="1" title="开始时间">
+        <span class="muted" style="font-size:11px">至</span>
+        <input id="customEnd" class="dt-input" type="datetime-local" step="1" title="结束时间">
+        <button class="btn" id="btnApplyRange" onclick="applyCustomRange()">应用</button>
+        <button class="btn" id="btnResetRange" onclick="switchRange('15m')" style="display:none">重置</button>
       </div>
     </div>
     <div class="meta mono" id="navMeta"></div>
@@ -1126,7 +1230,7 @@ function renderMetrics() {
     {k:'网络会话', v:DATA.net_sessions.length, c:'', act: "jumpDetail('net')", tip:'跳转到网络会话明细'},
     {k:'外部连接', v:extNet, c: extNet > 0 ? 'warn' : '', act: "jumpDetail('net',{ext:true})", tip:'跳转到外部网络会话'},
     {k:'内存与注入', v:(DATA.mem_events || []).length, c: (DATA.mem_events || []).some(m => m.rwx || m.kind === 'ptrace' || m.kind === 'vm_writev' || m.kind === 'memfd_create') ? 'crit' : '', act: "jumpDetail('mem')", tip:'查看 memfd/可执行映射/注入事件'},
-    {k:'合并重复事件', v:DATA.stats.raw_file_events_merged, c:'', act: "jumpDetail('files',{cats:'all',merged:true})", tip:'跳转到发生合并的文件记录'},
+    {k:'合并重复事件', v:DATA.window_merged_events != null ? DATA.window_merged_events : DATA.stats.raw_file_events_merged, c:'', act: "jumpDetail('files',{cats:'all',merged:true})", tip:'当前所选窗口内被聚合的重复文件事件数'},
     {k:'丢包计数', v:DATA.stats.kernel.ringbuf_dropped, c:'', act:'', tip:'内核环形缓冲丢包数'},
     {k:'守护进程内存', v:`${rssMb} MB`, c:'', act: "window.open('/api/status','_blank')", tip:'查看实时状态 JSON'},
     {k:'冷热存储', v:'查询中', id:'stgCardVal', c:'', act: "window.open('/api/storage','_blank')", tip:'查看温冷段文件与磁盘占用'},

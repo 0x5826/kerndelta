@@ -3,13 +3,14 @@ use crate::ai_api::{
     requested_range_secs, ArtifactStore,
 };
 use crate::report::{
-    build_report_data_js, render_overview_html, render_svg_from_snap, render_trace_html,
+    build_report_data_js_range, render_overview_html, render_svg_from_snap, render_trace_html,
     render_tree_html,
 };
 use crate::daemon::StartupReport;
-use crate::storage::{disabled_storage_stats, StorageStats, TieredStorage};
-use crate::timeline::{DaemonStats, KernelStats, SnapshotPayload, TimelineStore};
+use crate::storage::{disabled_storage_stats, unix_now_ms, StorageStats, TieredStorage};
+use crate::timeline::{DaemonStats, KernelStats, ProcView, SnapshotPayload, TimelineStore};
 use aya::maps::PerCpuArray;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
@@ -49,9 +50,16 @@ fn json_error_bytes(msg: &str) -> Vec<u8> {
 
 struct DataCache {
     at: Instant,
-    range_secs: u64,
+    key: (u64, Option<u64>, Option<u64>),
     data_js: Arc<Vec<u8>>,
     svg: Arc<Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+struct TimeQuery {
+    range_secs: u64,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -159,23 +167,127 @@ fn fetch_startup(source: &SnapshotSource) -> Result<serde_json::Value, String> {
     }
 }
 
-fn parse_range_query(target: &str, default_secs: u64) -> u64 {
-    let Some(q) = target.split('?').nth(1) else {
-        return default_secs;
-    };
-    for kv in q.split('&') {
-        if let Some(val) = kv.strip_prefix("range=") {
-            return match val {
-                "15m" => 900,
-                "1h" => 3600,
-                "6h" => 21_600,
-                "24h" => 86_400,
-                "7d" => 604_800,
-                other => other.parse::<u64>().unwrap_or(default_secs).max(60),
+fn parse_time_query(target: &str, default_secs: u64) -> TimeQuery {
+    let mut range_secs = default_secs;
+    let mut start_ms: Option<u64> = None;
+    let mut end_ms: Option<u64> = None;
+    if let Some(q) = target.split('?').nth(1) {
+        for kv in q.split('&') {
+            if let Some(val) = kv.strip_prefix("range=") {
+                range_secs = match val {
+                    "15m" => 900,
+                    "1h" => 3600,
+                    "6h" => 21_600,
+                    "24h" => 86_400,
+                    "7d" => 604_800,
+                    other => other.parse::<u64>().unwrap_or(default_secs).max(60),
+                };
+            } else if let Some(val) = kv.strip_prefix("start_ms=") {
+                start_ms = val.parse::<u64>().ok();
+            } else if let Some(val) = kv.strip_prefix("end_ms=") {
+                end_ms = val.parse::<u64>().ok();
+            }
+        }
+    }
+    if let (Some(s), Some(e)) = (start_ms, end_ms) {
+        if e > s {
+            let clamped_s = if e - s > 604_800_000 {
+                e - 604_800_000
+            } else {
+                s
+            };
+            let now_ms = unix_now_ms();
+            let age_secs = now_ms.saturating_sub(clamped_s) / 1000 + 60;
+            return TimeQuery {
+                range_secs: age_secs.max(default_secs).min(604_800),
+                start_ms: Some(clamped_s),
+                end_ms: Some(e),
             };
         }
     }
-    default_secs
+    TimeQuery {
+        range_secs,
+        start_ms: None,
+        end_ms: None,
+    }
+}
+
+fn slice_snapshot_by_wall_ms(mut snap: SnapshotPayload, start_ms: u64, end_ms: u64) -> SnapshotPayload {
+    let to_boot = |ms: u64| -> u64 {
+        let delta_ms = ms as i128 - snap.generated_unix_ms as i128;
+        (snap.boot_now_ns as i128 + delta_ms * 1_000_000).max(0) as u64
+    };
+    let start_ns = to_boot(start_ms);
+    let end_ns = to_boot(end_ms);
+
+    let mut active_procs = HashSet::new();
+    snap.file_changes.retain(|fc| {
+        let keep = fc.last_ts_ns >= start_ns && fc.first_ts_ns <= end_ns;
+        if keep {
+            active_procs.insert(fc.proc_id);
+        }
+        keep
+    });
+    let mut active_pids = HashSet::new();
+    snap.net_sessions.retain(|ns| {
+        let keep = ns.last_ts_ns >= start_ns && ns.open_ts_ns <= end_ns;
+        if keep && ns.pid > 0 {
+            active_pids.insert(ns.pid);
+        }
+        keep
+    });
+    snap.mem_events.retain(|me| {
+        let keep = me.last_ts_ns >= start_ns && me.first_ts_ns <= end_ns;
+        if keep {
+            active_procs.insert(me.proc_id);
+        }
+        keep
+    });
+
+    for p in &snap.procs {
+        let in_win = (!p.from_proc_scan && p.birth_ts_ns >= start_ns && p.birth_ts_ns <= end_ns)
+            || p.exec_ts_ns.map(|t| t >= start_ns && t <= end_ns).unwrap_or(false)
+            || p.exit_ts_ns.map(|t| t >= start_ns && t <= end_ns).unwrap_or(false)
+            || active_pids.contains(&p.pid);
+        if in_win {
+            active_procs.insert(p.proc_id);
+        }
+    }
+    let parent_by_id: BTreeMap<u64, Option<u64>> = snap
+        .procs
+        .iter()
+        .map(|p| (p.proc_id, p.parent_proc_id))
+        .collect();
+    let seeds: Vec<u64> = active_procs.iter().copied().collect();
+    for mut id in seeds {
+        for _ in 0..24 {
+            if let Some(Some(parent)) = parent_by_id.get(&id).copied() {
+                if active_procs.insert(parent) {
+                    id = parent;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+    let procs: Vec<ProcView> = snap
+        .procs
+        .into_iter()
+        .filter(|p| active_procs.contains(&p.proc_id))
+        .collect();
+    snap.procs = procs;
+    snap.window_start_ns = start_ns;
+    snap.window_secs = ((end_ms - start_ms) / 1000).max(1);
+    snap
+}
+
+fn fetch_snapshot_tq(source: &SnapshotSource, tq: TimeQuery) -> Result<SnapshotPayload, String> {
+    let snap = fetch_snapshot(source, tq.range_secs)?;
+    if let (Some(s), Some(e)) = (tq.start_ms, tq.end_ms) {
+        Ok(slice_snapshot_by_wall_ms(snap, s, e))
+    } else {
+        Ok(snap)
+    }
 }
 
 fn trim_heap() {
@@ -187,24 +299,25 @@ fn trim_heap() {
 
 fn get_cached_light(
     source: &SnapshotSource,
-    range_secs: u64,
+    tq: TimeQuery,
     cache: &Arc<Mutex<Option<DataCache>>>,
 ) -> Result<(Arc<Vec<u8>>, Arc<Vec<u8>>), String> {
+    let key = (tq.range_secs, tq.start_ms, tq.end_ms);
     if let Ok(guard) = cache.lock() {
         if let Some(c) = guard.as_ref() {
-            if c.range_secs == range_secs && c.at.elapsed() < Duration::from_secs(2) {
+            if c.key == key && c.at.elapsed() < Duration::from_secs(2) {
                 return Ok((Arc::clone(&c.data_js), Arc::clone(&c.svg)));
             }
         }
     }
-    let snap = fetch_snapshot(source, range_secs)?;
-    let data_js = Arc::new(build_report_data_js(&snap)?.into_bytes());
+    let snap = fetch_snapshot_tq(source, tq)?;
+    let data_js = Arc::new(build_report_data_js_range(&snap, tq.start_ms, tq.end_ms)?.into_bytes());
     let svg = Arc::new(render_svg_from_snap(&snap).into_bytes());
     drop(snap);
     if let Ok(mut guard) = cache.lock() {
         *guard = Some(DataCache {
             at: Instant::now(),
-            range_secs,
+            key,
             data_js: Arc::clone(&data_js),
             svg: Arc::clone(&svg),
         });
@@ -395,7 +508,7 @@ pub fn run_serve_with_source(
                 );
                 return;
             }
-            let range_secs = parse_range_query(target, default_window_secs);
+            let tq = parse_time_query(target, default_window_secs);
             match path {
                 "/api/ai/openapi.json" => {
                     write_http(&mut stream, "200 OK", "application/json; charset=utf-8", &oapi);
@@ -605,7 +718,7 @@ pub fn run_serve_with_source(
                         e.as_bytes(),
                     ),
                 },
-                "/report_data.js" => match get_cached_light(&source, range_secs, &cache) {
+                "/report_data.js" => match get_cached_light(&source, tq, &cache) {
                     Ok((data_js, _)) => {
                         write_http(
                             &mut stream,
@@ -621,7 +734,7 @@ pub fn run_serve_with_source(
                         e.as_bytes(),
                     ),
                 },
-                "/process_timeline.svg" => match get_cached_light(&source, range_secs, &cache) {
+                "/process_timeline.svg" => match get_cached_light(&source, tq, &cache) {
                     Ok((_, svg)) => {
                         write_http(&mut stream, "200 OK", "image/svg+xml; charset=utf-8", &svg);
                     }
@@ -632,7 +745,7 @@ pub fn run_serve_with_source(
                         e.as_bytes(),
                     ),
                 },
-                "/api/snapshot" | "/snapshot.json" => match fetch_snapshot(&source, range_secs) {
+                "/api/snapshot" | "/snapshot.json" => match fetch_snapshot_tq(&source, tq) {
                     Ok(snap) => {
                         let body = serde_json::to_vec(&snap).unwrap_or_default();
                         drop(snap);
@@ -652,7 +765,7 @@ pub fn run_serve_with_source(
                         e.as_bytes(),
                     ),
                 },
-                "/file_changes.jsonl" => match fetch_snapshot(&source, range_secs) {
+                "/file_changes.jsonl" => match fetch_snapshot_tq(&source, tq) {
                     Ok(snap) => {
                         let mut out = Vec::new();
                         for fc in &snap.file_changes {
@@ -678,7 +791,7 @@ pub fn run_serve_with_source(
                         e.as_bytes(),
                     ),
                 },
-                "/net_sessions.jsonl" => match fetch_snapshot(&source, range_secs) {
+                "/net_sessions.jsonl" => match fetch_snapshot_tq(&source, tq) {
                     Ok(snap) => {
                         let mut out = Vec::new();
                         for ns in &snap.net_sessions {
@@ -704,7 +817,7 @@ pub fn run_serve_with_source(
                         e.as_bytes(),
                     ),
                 },
-                "/log_deltas.txt" => match fetch_snapshot(&source, range_secs) {
+                "/log_deltas.txt" => match fetch_snapshot_tq(&source, tq) {
                     Ok(snap) => {
                         let mut log_txt = String::new();
                         for ld in &snap.log_deltas {
