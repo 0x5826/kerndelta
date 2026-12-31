@@ -1,0 +1,31 @@
+# Build artifacts
+/target
+**/target
+Cargo.lock
+*.o
+*.so
+
+# Runtime data and local exports
+/bin
+/var
+/run
+/kerndelta-report
+/trace-snap-report
+dev-test/
+*.jsonl
+*.json.gz
+*.tmp
+*.pid
+*.sock
+*.log
+
+# Environment and secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Editor and OS files
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,21 @@
+[Unit]
+Description=kerndelta eBPF delta timeline recorder
+After=network.target local-fs.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+Group=root
+LimitMEMLOCK=infinity
+RuntimeDirectory=kerndelta
+StateDirectory=kerndelta
+ExecStartPre=/usr/local/bin/kerndelta doctor --ebpf /usr/local/bin/kerndelta-ebpf --socket /run/kerndelta/kerndelta.sock --persist-dir /var/lib/kerndelta
+ExecStart=/usr/local/bin/kerndelta daemon --ebpf /usr/local/bin/kerndelta-ebpf --socket /run/kerndelta/kerndelta.sock --pid-file /run/kerndelta/kerndelta.pid --http 127.0.0.1:18090 --window 15m --persist-dir /var/lib/kerndelta --warm-retain 24h --cold-retain 7d --max-disk-mb 512
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+EnvironmentFile=-/etc/kerndelta.env
+
+[Install]
+WantedBy=multi-user.target
