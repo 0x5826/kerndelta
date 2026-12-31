@@ -1670,9 +1670,11 @@ pub fn render_trace_html() -> String {
   .pi-name {{ font-weight: 600; color: #f1f5f9; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
   .pi-mid {{ font-size: 11px; color: #8492a6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
   .pi-tags {{ display: flex; gap: 4px; flex-wrap: wrap; }}
-  .crumb {{ display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-bottom: 12px; font-size: 11px; color: var(--muted); }}
-  .crumb a {{ background: #161f2c; border: 1px solid #263345; color: #cbd5e1; padding: 2px 7px; border-radius: 3px; font-family: ui-monospace, Menlo, monospace; white-space: nowrap; }}
-  .crumb a.cur {{ border-color: var(--blue); color: #f8fafc; }}
+  .crumb {{ display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-bottom: 12px; font-size: 11px; color: var(--muted); }}
+  .crumb a {{ background: #162233; border: 1px solid #2b3f59; color: #dbeafe; padding: 3px 9px; border-radius: 4px; font-family: ui-monospace, Menlo, monospace; white-space: nowrap; transition: filter 0.12s ease, border-color 0.12s ease; }}
+  .crumb a:hover {{ filter: brightness(1.2); border-color: #60a5fa; text-decoration: none; }}
+  .crumb a.cur {{ background: linear-gradient(90deg, rgba(37, 99, 235, 0.46), rgba(14, 165, 233, 0.36)); border-color: #38bdf8; color: #f8fafc; font-weight: 600; }}
+  .crumb-sep {{ color: #64748b; font-size: 11px; user-select: none; }}
   .story-head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }}
   .story-title {{ font-size: 16px; font-weight: 600; color: #f8fafc; }}
   .story-sub {{ font-size: 12px; color: var(--muted); margin-top: 4px; word-break: break-all; }}
@@ -1827,7 +1829,18 @@ function renderStory() {{
   }}
   const sig = sigMap.get(p.proc_id) || {{score:0, tags:[], write_ops:0, read_ops:0, net_ops:0}};
   const chain = buildAncestry(p);
-  const crumbHtml = chain.map((n, i) => `${{i ? ' &gt; ' : ''}}<a class="${{n.proc_id === p.proc_id ? 'cur' : ''}}" href="trace.html?proc_id=${{n.proc_id}}" onclick="event.preventDefault();pickProc(${{n.proc_id}})">${{esc(n.comm)}}#${{n.pid}}</a>`).join('');
+  const crumbHtml = chain.map((n, i) => {{
+    const isCur = n.proc_id === p.proc_id;
+    const t = chain.length > 1 ? i / (chain.length - 1) : 1;
+    const lStart = Math.round(14 + t * 14);
+    const lEnd = Math.round(18 + t * 18);
+    const bL = Math.round(28 + t * 28);
+    const style = isCur
+      ? ''
+      : ` style="background:linear-gradient(90deg, hsl(215 44% ${{lStart}}%), hsl(204 52% ${{lEnd}}%));border-color:hsl(212 58% ${{bL}}%);color:${{t > 0.55 ? '#f1f5f9' : '#cbd5e1'}}"`;
+    const href = pageUrl('trace.html', `proc_id=${{n.proc_id}}`);
+    return `${{i ? '<span class="crumb-sep">&gt;</span>' : ''}}<a class="${{isCur ? 'cur' : ''}}"${{style}} href="${{href}}" onclick="event.preventDefault();pickProc(${{n.proc_id}})">${{esc(n.comm)}}#${{n.pid}}</a>`;
+  }}).join('');
 
   const kids = childrenMap.get(p.proc_id) || [];
   const kidsHtml = kids.length
